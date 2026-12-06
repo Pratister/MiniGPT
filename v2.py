@@ -1,46 +1,40 @@
+import argparse
+import time
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
 # hyperparameters
-batch_size = 64 # how many independent sequences will we process in parallel?
-block_size = 256 # what is the maximum context length for predictions?
+batch_size = 32 # how many independent sequences will we process in parallel?
+block_size = 128 # what is the maximum context length for predictions?
 max_iters = 5000
-eval_interval = 500
+eval_interval = 250
 learning_rate = 3e-4
 device = 'mps' if torch.backends.mps.is_available() else 'cpu'
-eval_iters = 200
-n_embd = 384
-n_head = 6
-n_layer = 6
-dropout = 0.2
+eval_iters = 10
+n_embd = 192
+n_head = 4
+n_layer = 4
+dropout = 0.1
 # ------------
 
 torch.manual_seed(1337)
 
-# wget https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
-with open('input.txt', 'r', encoding='utf-8') as f:
-    text = f.read()
+def load_training_data():
+    with open('input.txt', encoding='utf-8') as f:
+        text = f.read()
+    chars = sorted(set(text))
+    stoi = {ch: i for i, ch in enumerate(chars)}
+    data = torch.tensor([stoi[ch] for ch in text], dtype=torch.long)
+    n = int(0.9 * len(data))
+    return chars, data[:n], data[n:]
 
-# here are all the unique characters that occur in this text
-chars = sorted(list(set(text)))
-vocab_size = len(chars)
-# create a mapping from characters to integers
-stoi = { ch:i for i,ch in enumerate(chars) }
-itos = { i:ch for i,ch in enumerate(chars) }
-encode = lambda s: [stoi[c] for c in s] # encoder: take a string, output a list of integers
-decode = lambda l: ''.join([itos[i] for i in l]) # decoder: take a list of integers, output a string
 
-# Train and test splits
-data = torch.tensor(encode(text), dtype=torch.long)
-n = int(0.9*len(data)) # first 90% will be train, rest val
-train_data = data[:n]
-val_data = data[n:]
-
-# data loading
-def get_batch(split):
+def get_batch(data):
     # generate a small batch of data of inputs x and targets y
-    data = train_data if split == 'train' else val_data
     ix = torch.randint(len(data) - block_size, (batch_size,))
     x = torch.stack([data[i:i+block_size] for i in ix])
     y = torch.stack([data[i+1:i+block_size+1] for i in ix])
@@ -48,63 +42,42 @@ def get_batch(split):
     return x, y
 
 @torch.no_grad() #telling PyTorch not to compute gradients will speed up this part
-def estimate_loss():
+def estimate_loss(model, train_data, val_data):
     out = {}
     model.eval()
-    for split in ['train', 'val']:
+    for split, data in [('train', train_data), ('val', val_data)]:
         losses = torch.zeros(eval_iters)
         for k in range(eval_iters):
-            X, Y = get_batch(split)
+            X, Y = get_batch(data)
             logits, loss = model(X, Y)
             losses[k] = loss.item()
         out[split] = losses.mean()
     model.train()
     return out
 
-class Head(nn.Module):
-
-    def __init__(self, head_size):
-        super().__init__()
-        self.key = nn.Linear(n_embd,head_size,bias=False)
-        self.query = nn.Linear(n_embd, head_size, bias = False)
-        self.value = nn.Linear(n_embd, head_size, bias = False)
-        self.register_buffer('tril',torch.tril(torch.ones(block_size,block_size))) #register_buffer(name,what it is)
-
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self,x):
-        B, T, C = x.shape
-        k = self.key(x)   # (B,T,C)
-        q = self.query(x) # (B,T,C)
-
-        #computng attention score/affinityies
-        wei = q @k.transpose(-2,-1) * C**-0.5 # (B,T,C) @ (B,C,T) -> (B,T,T)
-        wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf')) # (B,T,T)
-        wei = F.softmax(wei,dim=-1) # (B,T,T)
-        wei = self.dropout(wei)
-
-        v = self.value(x) # (B,T,C)
-        out = wei@v # (B,T,T) @ (B,T,C) -> (B,T,C)
-        return out
-
 class MultiHeadAttention(nn.Module):
 
-    def __init__(self,num_heads,head_size):
+    def __init__(self, n_embd, num_heads, head_size, dropout):
         super().__init__()
-        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
-        self.proj = nn.Linear(n_embd,n_embd)
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.qkv = nn.Linear(n_embd, 3 * n_embd, bias=False)
+        self.proj = nn.Linear(n_embd, n_embd)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self,x):
-        out = torch.cat([h(x) for h in self.heads], dim=-1) #concatenating the output of each head along the channel dimension
-        out = self.dropout(self.proj(out))
-        return out
-# super simple bigram model
+    def forward(self, x):
+        B, T, C = x.shape
+        q, k, v = self.qkv(x).view(B, T, 3, self.num_heads, self.head_size).permute(2, 0, 3, 1, 4)
+        out = F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, dropout_p=self.dropout.p if self.training else 0.0
+        )
+        out = out.transpose(1, 2).reshape(B, T, C)
+        return self.dropout(self.proj(out))
 
 
 class FeedForward(nn.Module):
 
-    def __init__(self,n_embd):
+    def __init__(self, n_embd, dropout):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(n_embd, 4*n_embd),
@@ -118,12 +91,12 @@ class FeedForward(nn.Module):
 
 class Block(nn.Module):
 
-    def __init__(self, num_embd, num_heads):
+    def __init__(self, n_embd, num_heads, dropout):
         super().__init__()
-        head_size = num_embd//num_heads
-        self.sa = MultiHeadAttention(num_heads,head_size)
+        head_size = n_embd // num_heads
+        self.sa = MultiHeadAttention(n_embd, num_heads, head_size, dropout)
         self.dropout = nn.Dropout(dropout)
-        self.ffwd = FeedForward(n_embd)
+        self.ffwd = FeedForward(n_embd, dropout)
         self.ln1 = nn.LayerNorm(n_embd) #per token normalization, normalizing across b*t =32 dimension
         self.ln2 = nn.LayerNorm(n_embd)
 
@@ -132,16 +105,22 @@ class Block(nn.Module):
         x = x + self.ffwd(self.ln2(x))  
         return x
     
-class BigramLanguageModel(nn.Module):
+class GPTLanguageModel(nn.Module):
 
-    def __init__(self):
+    def __init__(self, vocab_size, block_size, n_embd, n_head, n_layer, dropout):
         super().__init__()
-        # each token directly reads off the logits for the next token from a lookup table
         self.token_embedding_table = nn.Embedding(vocab_size, n_embd)
         self.position_embedding_table = nn.Embedding(block_size, n_embd)
-        self.blocks = nn.Sequential(*[Block(n_embd, n_head) for _ in range(n_layer)])
+        self.blocks = nn.Sequential(*[Block(n_embd, n_head, dropout) for _ in range(n_layer)])
         self.ln_f = nn.LayerNorm(n_embd) #final layer norm
         self.lm_head = nn.Linear(n_embd,vocab_size)
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module):
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        if isinstance(module, nn.Linear) and module.bias is not None:
+            nn.init.zeros_(module.bias)
 
     def forward(self, idx, targets=None):
         B, T = idx.shape
@@ -149,7 +128,7 @@ class BigramLanguageModel(nn.Module):
         # idx and targets are both (B,T) tensor of integers
         token_embed = self.token_embedding_table(idx) # (B,T,C)
         # get the position embeddings
-        pos_embed = self.position_embedding_table(torch.arange(T, device=device)) # (T,C)
+        pos_embed = self.position_embedding_table(torch.arange(T, device=idx.device)) # (T,C)
         x = token_embed + pos_embed # postional embeddings are broadcastead across the batch dimension and added to batch of token embeddings
         x = self.blocks(x) #()
         x = self.ln_f(x) # (B,T,C)
@@ -169,7 +148,7 @@ class BigramLanguageModel(nn.Module):
         # idx is (B, T) array of indices in the current context
         for _ in range(max_new_tokens):
             #crop idx to the last block_size tokens
-            idx_cond = idx[:, -block_size:]
+            idx_cond = idx[:, -self.position_embedding_table.num_embeddings:]
             # get the predictions
             logits, loss = self(idx_cond)
             # focus only on the last time step
@@ -182,28 +161,83 @@ class BigramLanguageModel(nn.Module):
             idx = torch.cat((idx, idx_next), dim=1) # (B, T+1)
         return idx
 
-model = BigramLanguageModel()
-m = model.to(device)
+@torch.inference_mode()
+def sample(model, chars):
+    model.eval()
+    context = torch.zeros((1, 1), dtype=torch.long, device=device)
+    tokens = model.generate(context, max_new_tokens=500)[0].tolist()
+    print(''.join(chars[i] for i in tokens))
 
-# create a PyTorch optimizer
-optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 
-for iter in range(max_iters):
+def train(output):
+    chars, train_data, val_data = load_training_data()
+    config = dict(vocab_size=len(chars), block_size=block_size, n_embd=n_embd,
+                  n_head=n_head, n_layer=n_layer, dropout=dropout)
+    model = GPTLanguageModel(**config).to(device)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    count = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"{count:,} trainable parameters on {device} | {max_iters:,} training steps", flush=True)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+    start = time.monotonic()
+    step = 0
+    best_val = float("inf")
+    best_weights = None
+    best_step = 0
+    while step < max_iters:
+        if step % eval_interval == 0:
+            losses = estimate_loss(model, train_data, val_data)
+            if losses["val"] < best_val:
+                best_val = losses["val"].item()
+                best_step = step
+                best_weights = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
+            elapsed = (time.monotonic() - start) / 60
+            print(f"step {step} | elapsed {elapsed:.2f} min | train loss {losses['train']:.4f}, "
+                  f"val loss {losses['val']:.4f}", flush=True)
 
-    # every once in a while evaluate the loss on train and val sets
-    if iter % eval_interval == 0:
-        losses = estimate_loss()
-        print(f"step {iter}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        xb, yb = get_batch(train_data)
+        _, loss = model(xb, yb)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        step += 1
+        if device == 'mps' and step % 10 == 0:
+            torch.mps.synchronize()
 
-    # sample a batch of data
-    xb, yb = get_batch('train')
+    losses = estimate_loss(model, train_data, val_data)
+    elapsed = (time.monotonic() - start) / 60
+    print(f"finished {step} steps | total time including validation {elapsed:.2f} min | "
+          f"final val loss {losses['val']:.4f}", flush=True)
+    if best_weights is not None and best_val < losses["val"]:
+        model.load_state_dict(best_weights)
+        print(f"Sampling from step {best_step} (val loss {best_val:.4f})")
+    else:
+        best_step = step
+        best_val = losses["val"].item()
 
-    # evaluate the loss
-    logits, loss = model(xb, yb)
-    optimizer.zero_grad(set_to_none=True)
-    loss.backward()
-    optimizer.step()
+    checkpoint = {
+        "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+        "config": config, "chars": chars, "step": best_step, "val_loss": best_val,
+    }
+    with NamedTemporaryFile(dir=output.parent, delete=False) as tmp:
+        temp_path = Path(tmp.name)
+    try:
+        torch.save(checkpoint, temp_path)
+        temp_path.replace(output)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    print(f"Saved step {best_step} to {output.resolve()}", flush=True)
+    sample(model, chars)
 
-# generate from the model
-context = torch.zeros((1, 1), dtype=torch.long, device=device)
-print(decode(m.generate(context, max_new_tokens=500)[0].tolist()))
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--output', type=Path, default=Path('minigpt.pt'), help='checkpoint destination')
+    parser.add_argument('--load', type=Path, help='generate text from a saved checkpoint')
+    args = parser.parse_args()
+    if args.load:
+        checkpoint = torch.load(args.load, map_location='cpu', weights_only=True)
+        model = GPTLanguageModel(**checkpoint["config"])
+        model.load_state_dict(checkpoint["model_state_dict"])
+        sample(model.to(device), checkpoint["chars"])
+    else:
+        train(args.output)
