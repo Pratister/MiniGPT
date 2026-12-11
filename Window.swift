@@ -25,7 +25,7 @@ class WindowController: NSObject, NSApplicationDelegate, WKScriptMessageHandler 
                           styleMask: [.titled, .resizable, .closable, .miniaturizable],
                           backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .darkAqua)
-        window.title = "Shakesphere"
+        window.title = "Shakesphere GPT"
         window.contentMinSize = NSSize(width: 420, height: 430)
         window.contentView = web
         window.center()
